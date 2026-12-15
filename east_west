@@ -1,0 +1,492 @@
+"""perceptron6.py
+CNN on MNIST + MADBase with numeral-system recognition and drawing demo.
+"""
+
+import numpy as np
+import matplotlib
+matplotlib.use("MacOSX")  # interactive backend on macOS; must be before pyplot
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
+from torchvision import datasets as tv_datasets, transforms
+from torch.utils.data import Dataset, ConcatDataset, DataLoader
+from datasets import load_dataset
+from tqdm import tqdm
+
+torch.manual_seed(0)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# ---------------------------
+# 1) Models
+# ---------------------------
+class Net(nn.Module):
+    """Digit classifier: 10 classes (0-9)."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(1, 10, 5)
+        self.conv2 = nn.Conv2d(10, 20, 5)
+        self.fc1 = nn.Linear(320, 50)
+        self.fc2 = nn.Linear(50, 10)
+
+    def forward(self, x):
+        x = F.relu(F.max_pool2d(self.conv1(x), 2))
+        x = F.relu(F.max_pool2d(self.conv2(x), 2))
+        x = x.view(x.size(0), -1)
+        x = F.relu(self.fc1(x))
+        x = self.fc2(x)
+        return F.log_softmax(x, dim=1)
+
+
+class SystemNet(nn.Module):
+    """Numeral-system classifier: 0 = Western, 1 = Eastern Arabic."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(1, 16, 5)
+        self.conv2 = nn.Conv2d(16, 32, 5)
+        self.fc1 = nn.Linear(32 * 4 * 4, 64)
+        self.fc2 = nn.Linear(64, 2)
+
+    def forward(self, x):
+        x = F.relu(F.max_pool2d(self.conv1(x), 2))
+        x = F.relu(F.max_pool2d(self.conv2(x), 2))
+        x = x.view(x.size(0), -1)
+        x = F.relu(self.fc1(x))
+        return self.fc2(x)
+
+
+model = Net().to(device)
+system_model = SystemNet().to(device)
+
+# ---------------------------
+# 2) Data pipeline: MNIST + MADBase
+# ---------------------------
+batch_size = 128
+transform = transforms.Compose([
+    transforms.ToTensor(),
+    transforms.Normalize((0.1307,), (0.3081,))
+])
+
+
+class HFDigitDataset(Dataset):
+    def __init__(self, hf_split, transform=None):
+        self.ds = hf_split
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, idx):
+        item = self.ds[idx]
+        img = item["image"].convert("L")
+        if self.transform is not None:
+            img = self.transform(img)
+        return img, int(item["label"])
+
+
+class SystemLabelDataset(Dataset):
+    """Adds the numeral-system label: 0 = Western, 1 = Eastern."""
+
+    def __init__(self, base, system):
+        self.base = base
+        self.system = system
+
+    def __len__(self):
+        return len(self.base)
+
+    def __getitem__(self, idx):
+        img, digit = self.base[idx]
+        return img, digit, self.system
+
+
+mnist_train = tv_datasets.MNIST(
+    root="data", train=True, download=True, transform=transform
+)
+mnist_test = tv_datasets.MNIST(
+    root="data", train=False, download=True, transform=transform
+)
+
+mad = load_dataset("MagedSaeed/MADBase")
+mad_train = HFDigitDataset(mad["train"], transform=transform)
+mad_test = HFDigitDataset(mad["test"], transform=transform)
+
+# Combined digit training set
+train_dataset = ConcatDataset([mnist_train, mad_train])
+test_dataset = ConcatDataset([mnist_test, mad_test])
+
+train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+
+# Additional labels for the numeral-system model
+system_train_dataset = ConcatDataset([
+    SystemLabelDataset(mnist_train, 0),
+    SystemLabelDataset(mad_train, 1),
+])
+system_test_dataset = ConcatDataset([
+    SystemLabelDataset(mnist_test, 0),
+    SystemLabelDataset(mad_test, 1),
+])
+
+system_train_loader = DataLoader(
+    system_train_dataset, batch_size=batch_size, shuffle=True
+)
+system_test_loader = DataLoader(
+    system_test_dataset, batch_size=batch_size, shuffle=False
+)
+
+print(f"Train samples: {len(train_dataset)} | Test samples: {len(test_dataset)}")
+
+# ---------------------------
+# 3) Optimizers
+# ---------------------------
+optimizer = optim.SGD(model.parameters(), lr=1e-2, momentum=0.5)
+system_optimizer = optim.Adam(system_model.parameters(), lr=1e-3)
+
+
+def train_one_epoch(model, loader, optimizer, device):
+    model.train()
+    losses = []
+
+    for data, target in tqdm(loader, desc="Train", leave=False):
+        data, target = data.to(device), target.to(device)
+
+        optimizer.zero_grad()
+        output = model(data)
+        loss = F.nll_loss(output, target)
+        loss.backward()
+        optimizer.step()
+
+        losses.append(loss.item())
+
+    return losses
+
+
+def train_system_one_epoch(model, loader, optimizer, device):
+    model.train()
+    losses = []
+
+    for data, _, system in tqdm(loader, desc="System train", leave=False):
+        data = data.to(device)
+        system = system.to(device)
+
+        optimizer.zero_grad()
+        output = model(data)
+        loss = F.cross_entropy(output, system)
+        loss.backward()
+        optimizer.step()
+
+        losses.append(loss.item())
+
+    return losses
+
+
+@torch.no_grad()
+def evaluate(model, loader, device, max_mistakes_to_store=32):
+    model.eval()
+    correct = 0
+    total = 0
+    mistakes = []
+
+    for data, target in tqdm(loader, desc="Test", leave=False):
+        data, target = data.to(device), target.to(device)
+
+        output = model(data)
+        pred = output.argmax(dim=1)
+
+        correct += (pred == target).sum().item()
+        total += target.numel()
+
+        if len(mistakes) < max_mistakes_to_store:
+            wrong_mask = pred != target
+            wrong_idx = wrong_mask.nonzero(as_tuple=False).squeeze(1).tolist()
+
+            for idx in wrong_idx:
+                if len(mistakes) >= max_mistakes_to_store:
+                    break
+
+                img = data[idx].detach().cpu().squeeze(0)
+                mistakes.append(
+                    (img, int(target[idx].cpu().item()), int(pred[idx].cpu().item()))
+                )
+
+    accuracy = 100.0 * correct / total
+    return accuracy, mistakes
+
+
+@torch.no_grad()
+def evaluate_system(model, loader, device):
+    model.eval()
+    correct = 0
+    total = 0
+
+    for data, _, system in tqdm(loader, desc="System test", leave=False):
+        data, system = data.to(device), system.to(device)
+        pred = model(data).argmax(dim=1)
+
+        correct += (pred == system).sum().item()
+        total += system.numel()
+
+    return 100.0 * correct / total
+
+
+# ---------------------------
+# 4) Training
+# ---------------------------
+epochs = 3
+all_losses = []
+
+for epoch in range(1, epochs + 1):
+    epoch_losses = train_one_epoch(model, train_loader, optimizer, device)
+    all_losses.extend(epoch_losses)
+
+    acc, _ = evaluate(model, test_loader, device, max_mistakes_to_store=0)
+    print(
+        f"Epoch {epoch}/{epochs} | "
+        f"mean train loss={np.mean(epoch_losses):.4f} | "
+        f"test accuracy={acc:.2f}%"
+    )
+
+print("Training the numeral-system classifier (Western vs. Eastern)...")
+system_epochs = 2
+
+for epoch in range(1, system_epochs + 1):
+    losses = train_system_one_epoch(
+        system_model, system_train_loader, system_optimizer, device
+    )
+    sys_acc = evaluate_system(system_model, system_test_loader, device)
+    print(
+        f"System epoch {epoch}/{system_epochs} | "
+        f"loss={np.mean(losses):.4f} | accuracy={sys_acc:.2f}%"
+    )
+
+# ---------------------------
+# 5) Loss curve
+# ---------------------------
+plt.plot(all_losses)
+plt.xlabel("Iteration (batch)")
+plt.ylabel("Training loss")
+plt.title("CNN on MNIST + MADBase: Training Loss")
+plt.show()
+
+# ---------------------------
+# 6) Visualize mistakes
+# ---------------------------
+acc, mistakes = evaluate(
+    model, test_loader, device, max_mistakes_to_store=9
+)
+print(f"Final test accuracy: {acc:.2f}%")
+
+if len(mistakes) > 0:
+    n = min(9, len(mistakes))
+    fig, axes = plt.subplots(3, 3, figsize=(6, 6))
+    axes = axes.flatten()
+
+    for i in range(9):
+        axes[i].axis("off")
+
+    for i in range(n):
+        img, y_true, y_pred = mistakes[i]
+        axes[i].imshow(img, cmap="gray")
+        axes[i].set_title(f"true={y_true}, predicted={y_pred}")
+        axes[i].axis("off")
+
+    plt.tight_layout()
+    plt.show()
+else:
+    print("No mistakes stored.")
+
+# ---------------------------
+# 7) Interactive drawing with numeral-system recognition
+# ---------------------------
+from matplotlib.widgets import Button
+
+EASTERN_DIGITS = "٠١٢٣٤٥٦٧٨٩"
+SYSTEM_NAMES = {
+    0: "Western Arabic (0-9)",
+    1: "Eastern Arabic (٠-٩)",
+}
+
+
+def draw_digits(model, system_model, device):
+    model.eval()
+    system_model.eval()
+
+    image = np.zeros((28, 28), dtype=np.float32)
+    last_point = None
+    drawing = False
+
+    fig, axes = plt.subplots(
+        2, 2,
+        figsize=(12, 9),
+        gridspec_kw={"width_ratios": [1.15, 1]}
+    )
+    fig.subplots_adjust(bottom=0.12, hspace=0.38, wspace=0.28)
+    fig.suptitle("Draw a Western or Eastern Arabic Digit", fontsize=16)
+
+    ax_draw = axes[0, 0]
+    ax_pred = axes[0, 1]
+    ax_east = axes[1, 0]
+    ax_west = axes[1, 1]
+
+    # Drawing canvas
+    canvas = ax_draw.imshow(
+        image, cmap="gray", vmin=0, vmax=1, interpolation="nearest"
+    )
+    ax_draw.set_title("Drawing board")
+    ax_draw.set_xticks([])
+    ax_draw.set_yticks([])
+    ax_draw.set_xlabel("Draw large and near the centre")
+
+    # Probability bar chart
+    bars = ax_pred.barh(range(10), np.zeros(10), color="steelblue")
+    ax_pred.set_yticks(range(10))
+    ax_pred.set_yticklabels(
+        [f"{i} / {EASTERN_DIGITS[i]}" for i in range(10)]
+    )
+    ax_pred.invert_yaxis()
+    ax_pred.set_xlim(0, 120)
+    ax_pred.set_xticks([0, 25, 50, 75, 100])
+    ax_pred.set_xlabel("Probability (%)")
+    ax_pred.set_title("Waiting for a digit...")
+    labels = [ax_pred.text(103, i, "", va="center") for i in range(10)]
+
+    # Eastern Arabic result panel
+    ax_east.set_xlim(0, 1)
+    ax_east.set_ylim(0, 1)
+    ax_east.axis("off")
+    ax_east.set_title("Closest Eastern Arabic digit", fontsize=13)
+    east_text = ax_east.text(
+        0.5, 0.55, "—",
+        ha="center", va="center",
+        fontsize=105,
+        fontfamily="DejaVu Sans"
+    )
+
+    # Western result panel
+    ax_west.set_xlim(0, 1)
+    ax_west.set_ylim(0, 1)
+    ax_west.axis("off")
+    ax_west.set_title("Closest Western digit", fontsize=13)
+    west_text = ax_west.text(
+        0.5, 0.55, "—",
+        ha="center", va="center",
+        fontsize=105,
+        fontfamily="DejaVu Sans"
+    )
+
+    @torch.no_grad()
+    def update_prediction():
+        canvas.set_data(image)
+
+        if image.max() == 0:
+            probabilities = np.zeros(10)
+            winner = None
+            system = None
+        else:
+            x = torch.from_numpy(image).reshape(1, 1, 28, 28)
+            x = ((x - 0.1307) / 0.3081).to(device)
+
+            probabilities = model(x).exp().cpu().numpy()[0] * 100
+            winner = int(probabilities.argmax())
+
+            system_probs = torch.softmax(system_model(x), dim=1).cpu().numpy()[0]
+            system = int(system_probs.argmax())
+
+        for i, bar in enumerate(bars):
+            bar.set_width(probabilities[i])
+            bar.set_color("seagreen" if i == winner else "steelblue")
+            labels[i].set_text(
+                f"{probabilities[i]:.1f}%" if winner is not None else ""
+            )
+
+        if winner is None:
+            ax_pred.set_title("Waiting for a digit...")
+            ax_east.set_title("Closest Eastern Arabic digit", fontsize=13)
+            ax_west.set_title("Closest Western digit", fontsize=13)
+            east_text.set_text("—")
+            west_text.set_text("—")
+        else:
+            confidence = probabilities[winner]
+            eastern_glyph = EASTERN_DIGITS[winner]
+
+            east_text.set_text(eastern_glyph)
+            west_text.set_text(str(winner))
+
+            ax_east.set_title(
+                f"Closest Eastern Arabic digit\n"
+                f"{eastern_glyph} ({confidence:.1f}%)",
+                fontsize=13
+            )
+            ax_west.set_title(
+                f"Closest Western digit\n"
+                f"{winner} ({confidence:.1f}%)",
+                fontsize=13
+            )
+
+            glyph = str(winner) if system == 0 else eastern_glyph
+            ax_pred.set_title(
+                f"Recognized: {glyph} — {SYSTEM_NAMES[system]}"
+            )
+
+        fig.canvas.draw_idle()
+
+    # Mouse painting
+    yy, xx = np.mgrid[0:28, 0:28]
+
+    def paint(event):
+        nonlocal last_point
+
+        if event.inaxes != ax_draw or event.xdata is None or event.ydata is None:
+            last_point = None
+            return
+
+        point = np.array([event.xdata, event.ydata])
+        start = point if last_point is None else last_point
+
+        steps = max(2, int(np.ceil(np.linalg.norm(point - start) * 2)) + 1)
+
+        for px, py in np.linspace(start, point, steps):
+            brush = np.exp(-((xx - px) ** 2 + (yy - py) ** 2) / 2)
+            image[:] = np.maximum(image, brush)
+
+        last_point = point
+        update_prediction()
+
+    def press(event):
+        nonlocal drawing, last_point
+        if event.inaxes == ax_draw and event.button == 1:
+            drawing = True
+            last_point = None
+            paint(event)
+
+    def move(event):
+        if drawing:
+            paint(event)
+
+    def release(event):
+        nonlocal drawing, last_point
+        drawing = False
+        last_point = None
+
+    def clear(event):
+        nonlocal drawing, last_point
+        image.fill(0)
+        drawing = False
+        last_point = None
+        update_prediction()
+
+    fig.canvas.mpl_connect("button_press_event", press)
+    fig.canvas.mpl_connect("motion_notify_event", move)
+    fig.canvas.mpl_connect("button_release_event", release)
+
+    clear_button = Button(fig.add_axes([0.42, 0.035, 0.16, 0.06]), "Clear")
+    clear_button.on_clicked(clear)
+    fig.clear_button = clear_button
+
+    plt.show(block=True)
+
+
+draw_digits(model, system_model, device)
