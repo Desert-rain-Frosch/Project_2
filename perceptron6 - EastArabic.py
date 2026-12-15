@@ -1,3 +1,5 @@
+#A COPY OF THE MODEL SUPPORTING EAST ARABIC DIGITS; INCLUDING A FUNCTIONAL INTERACTIVE WINDOW
+
 """perceptron6.py
 CNN on MNIST with PyTorch (training + evaluation + error inspection).
 
