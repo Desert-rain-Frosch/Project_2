@@ -1,0 +1,678 @@
+
+"""
+Experiments comparing Western and Eastern Arabic digit recognition.
+
+Experiment 1 (original Experiment 3):
+    Train separate models using different amounts of training data.
+
+Experiment 2 (original Experiment 5):
+    Train ONE CNN using both MNIST and MADBase.
+    Evaluate it separately on both test datasets.
+
+Experiment 3 (original Experiment 6):
+    Train separate models, then test each model on the OTHER dataset.
+
+Console menu:
+    1 = Training data quantity
+    2 = Combined CNN
+    3 = Cross-dataset recognition
+    0 = Exit
+"""
+
+import random
+import numpy as np
+import matplotlib.pyplot as plt
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
+
+from torch.utils.data import Dataset, DataLoader, Subset, ConcatDataset
+from torchvision import datasets as tv_datasets, transforms
+from datasets import load_dataset
+from tqdm import tqdm
+
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+SEED = 0
+BATCH_SIZE = 128
+EPOCHS = 3
+LEARNING_RATE = 0.01
+MOMENTUM = 0.5
+
+DATA_ROOT = "data"
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+EASTERN_DIGITS = "٠١٢٣٤٥٦٧٨٩"
+
+torch.manual_seed(SEED)
+np.random.seed(SEED)
+random.seed(SEED)
+
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+
+print("Using device:", DEVICE)
+
+
+# ============================================================
+# 2. CNN MODEL
+# ============================================================
+
+class Net(nn.Module):
+    """
+    CNN architecture used for both Western and Eastern digits.
+    Input:  1 x 28 x 28 grayscale image
+    Output: 10 digit classes
+    """
+
+    def __init__(self):
+        super().__init__()
+
+        self.conv1 = nn.Conv2d(1, 10, 5)
+        self.conv2 = nn.Conv2d(10, 20, 5)
+
+        self.fc1 = nn.Linear(320, 50)
+        self.fc2 = nn.Linear(50, 10)
+
+    def forward(self, x):
+        x = F.relu(F.max_pool2d(self.conv1(x), 2))
+        x = F.relu(F.max_pool2d(self.conv2(x), 2))
+
+        x = x.view(x.size(0), -1)
+
+        x = F.relu(self.fc1(x))
+        x = self.fc2(x)
+
+        return F.log_softmax(x, dim=1)
+
+
+def create_model():
+    return Net().to(DEVICE)
+
+
+# ============================================================
+# 3. DATA PREPROCESSING
+# ============================================================
+
+transform = transforms.Compose([
+    transforms.Grayscale(num_output_channels=1),
+    transforms.Resize((28, 28)),
+    transforms.ToTensor(),
+    transforms.Normalize((0.1307,), (0.3081,))
+])
+
+
+class HFDigitDataset(Dataset):
+    """Wrapper for the MADBase Hugging Face dataset."""
+
+    def __init__(self, hf_split, transform=None):
+        self.ds = hf_split
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, idx):
+        item = self.ds[idx]
+
+        image = item["image"].convert("L")
+
+        if self.transform is not None:
+            image = self.transform(image)
+
+        label = int(item["label"])
+
+        return image, label
+
+
+def load_all_data():
+    print("\nLoading MNIST...")
+
+    mnist_train = tv_datasets.MNIST(
+        root=DATA_ROOT,
+        train=True,
+        download=True,
+        transform=transform
+    )
+
+    mnist_test = tv_datasets.MNIST(
+        root=DATA_ROOT,
+        train=False,
+        download=True,
+        transform=transform
+    )
+
+    print("Loading MADBase...")
+
+    mad = load_dataset("MagedSaeed/MADBase")
+
+    mad_train = HFDigitDataset(
+        mad["train"],
+        transform=transform
+    )
+
+    mad_test = HFDigitDataset(
+        mad["test"],
+        transform=transform
+    )
+
+    print("\nDataset sizes:")
+    print(f"MNIST train:  {len(mnist_train)}")
+    print(f"MNIST test:   {len(mnist_test)}")
+    print(f"MADBase train: {len(mad_train)}")
+    print(f"MADBase test:  {len(mad_test)}")
+
+    return mnist_train, mnist_test, mad_train, mad_test
+
+
+# ============================================================
+# 4. TRAINING AND EVALUATION FUNCTIONS
+# ============================================================
+
+def train_one_epoch(model, loader, optimizer, description="Training"):
+    model.train()
+    total_loss = 0.0
+    total_samples = 0
+
+    for data, target in tqdm(loader, desc=description, leave=False):
+        data = data.to(DEVICE)
+        target = target.to(DEVICE)
+
+        optimizer.zero_grad()
+
+        output = model(data)
+        loss = F.nll_loss(output, target)
+
+        loss.backward()
+        optimizer.step()
+
+        batch_size = target.size(0)
+        total_loss += loss.item() * batch_size
+        total_samples += batch_size
+
+    return total_loss / total_samples
+
+
+@torch.no_grad()
+def evaluate_accuracy(model, loader, description="Testing"):
+    model.eval()
+
+    correct = 0
+    total = 0
+
+    for data, target in tqdm(loader, desc=description, leave=False):
+        data = data.to(DEVICE)
+        target = target.to(DEVICE)
+
+        output = model(data)
+        predictions = output.argmax(dim=1)
+
+        correct += (predictions == target).sum().item()
+        total += target.size(0)
+
+    return 100.0 * correct / total
+
+
+def train_model(model, train_loader, description):
+    optimizer = optim.SGD(
+        model.parameters(),
+        lr=LEARNING_RATE,
+        momentum=MOMENTUM
+    )
+
+    history = []
+
+    for epoch in range(1, EPOCHS + 1):
+        loss = train_one_epoch(
+            model,
+            train_loader,
+            optimizer,
+            description=f"{description} - Epoch {epoch}/{EPOCHS}"
+        )
+
+        history.append(loss)
+
+        print(
+            f"{description} | "
+            f"Epoch {epoch}/{EPOCHS} | "
+            f"Loss: {loss:.4f}"
+        )
+
+    return history
+
+
+def make_loader(dataset, shuffle=False):
+    return DataLoader(
+        dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=shuffle,
+        num_workers=0
+    )
+
+
+def make_random_subset(dataset, fraction, seed):
+    """Create a reproducible random subset of a dataset."""
+
+    number_of_samples = max(1, int(len(dataset) * fraction))
+
+    generator = torch.Generator()
+    generator.manual_seed(seed)
+
+    indices = torch.randperm(
+        len(dataset),
+        generator=generator
+    )[:number_of_samples].tolist()
+
+    return Subset(dataset, indices)
+
+
+# ============================================================
+# 5. EXPERIMENT 3:
+#    EFFECT OF TRAINING DATA QUANTITY
+# ============================================================
+
+def experiment_3(mnist_train, mnist_test, mad_train, mad_test):
+    print("\n" + "=" * 65)
+    print("EXPERIMENT 3: EFFECT OF TRAINING DATA QUANTITY")
+    print("=" * 65)
+
+    fractions = [0.01, 0.05, 0.10, 0.25, 0.50, 1.00]
+
+    west_accuracies = []
+    east_accuracies = []
+
+    west_sample_counts = []
+    east_sample_counts = []
+
+    west_test_loader = make_loader(mnist_test)
+    east_test_loader = make_loader(mad_test)
+
+    for i, fraction in enumerate(fractions):
+        print("\n" + "-" * 55)
+        print(f"Training with {fraction * 100:.0f}% of the data")
+        print("-" * 55)
+
+        # Create separate random subsets.
+        west_subset = make_random_subset(
+            mnist_train,
+            fraction,
+            SEED + i
+        )
+
+        east_subset = make_random_subset(
+            mad_train,
+            fraction,
+            SEED + 100 + i
+        )
+
+        west_sample_counts.append(len(west_subset))
+        east_sample_counts.append(len(east_subset))
+
+        print(f"Western training images: {len(west_subset)}")
+        print(f"Eastern training images: {len(east_subset)}")
+
+        west_loader = make_loader(west_subset, shuffle=True)
+        east_loader = make_loader(east_subset, shuffle=True)
+
+        # Train a fresh Western model.
+        model_west = create_model()
+
+        train_model(
+            model_west,
+            west_loader,
+            "Western model"
+        )
+
+        west_accuracy = evaluate_accuracy(
+            model_west,
+            west_test_loader,
+            "Western test"
+        )
+
+        # Train a fresh Eastern model.
+        model_east = create_model()
+
+        train_model(
+            model_east,
+            east_loader,
+            "Eastern model"
+        )
+
+        east_accuracy = evaluate_accuracy(
+            model_east,
+            east_test_loader,
+            "Eastern test"
+        )
+
+        west_accuracies.append(west_accuracy)
+        east_accuracies.append(east_accuracy)
+
+        print("\nResults:")
+        print(f"Western accuracy: {west_accuracy:.2f}%")
+        print(f"Eastern accuracy: {east_accuracy:.2f}%")
+
+    # Print result table.
+    print("\n" + "=" * 65)
+    print("EXPERIMENT 3 RESULTS")
+    print("=" * 65)
+
+    print(
+        f"{'Data':<12}"
+        f"{'West samples':<16}"
+        f"{'West acc.':<14}"
+        f"{'East samples':<16}"
+        f"{'East acc.':<12}"
+    )
+
+    for i, fraction in enumerate(fractions):
+        print(
+            f"{fraction * 100:>5.0f}%       "
+            f"{west_sample_counts[i]:<16}"
+            f"{west_accuracies[i]:<14.2f}"
+            f"{east_sample_counts[i]:<16}"
+            f"{east_accuracies[i]:.2f}"
+        )
+
+    # Plot accuracy against training data quantity.
+    percentages = [f * 100 for f in fractions]
+
+    plt.figure(figsize=(9, 5))
+
+    plt.plot(
+        percentages,
+        west_accuracies,
+        marker="o",
+        label="Western model (MNIST)"
+    )
+
+    plt.plot(
+        percentages,
+        east_accuracies,
+        marker="o",
+        label="Eastern model (MADBase)"
+    )
+
+    plt.xlabel("Percentage of training data used")
+    plt.ylabel("Test accuracy (%)")
+    plt.title("Effect of Training Data Quantity")
+    plt.xticks(percentages)
+    plt.ylim(0, 100)
+    plt.grid(True)
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
+
+
+# ============================================================
+# 6. EXPERIMENT 5:
+#    ONE CNN TRAINED ON BOTH DATASETS
+# ============================================================
+
+def experiment_5(mnist_train, mnist_test, mad_train, mad_test):
+    print("\n" + "=" * 65)
+    print("EXPERIMENT 5: ONE CNN TRAINED ON BOTH DATASETS")
+    print("=" * 65)
+
+    # Use equal numbers of training images from each dataset.
+    # This prevents the larger dataset from dominating training.
+    samples_per_dataset = min(
+        len(mnist_train),
+        len(mad_train)
+    )
+
+    print(
+        f"\nUsing {samples_per_dataset} MNIST images and "
+        f"{samples_per_dataset} MADBase images."
+    )
+
+    west_subset = make_random_subset(
+        mnist_train,
+        samples_per_dataset / len(mnist_train),
+        SEED
+    )
+
+    east_subset = make_random_subset(
+        mad_train,
+        samples_per_dataset / len(mad_train),
+        SEED + 1
+    )
+
+    # Combine both datasets into one training dataset.
+    combined_train = ConcatDataset([
+        west_subset,
+        east_subset
+    ])
+
+    combined_loader = make_loader(
+        combined_train,
+        shuffle=True
+    )
+
+    west_test_loader = make_loader(mnist_test)
+    east_test_loader = make_loader(mad_test)
+
+    # Only ONE model is created and trained.
+    combined_model = create_model()
+
+    train_model(
+        combined_model,
+        combined_loader,
+        "Combined model"
+    )
+
+    # Test the same model on both datasets.
+    print("\nTesting combined model on MNIST...")
+    west_accuracy = evaluate_accuracy(
+        combined_model,
+        west_test_loader,
+        "MNIST test"
+    )
+
+    print("\nTesting combined model on MADBase...")
+    east_accuracy = evaluate_accuracy(
+        combined_model,
+        east_test_loader,
+        "MADBase test"
+    )
+
+    print("\n" + "=" * 65)
+    print("EXPERIMENT 5 RESULTS")
+    print("=" * 65)
+
+    print(f"Combined training images: {len(combined_train)}")
+    print(f"MNIST test accuracy:  {west_accuracy:.2f}%")
+    print(f"MADBase test accuracy: {east_accuracy:.2f}%")
+
+    plt.figure(figsize=(7, 5))
+
+    plt.bar(
+        ["MNIST\nWestern digits", "MADBase\nEastern digits"],
+        [west_accuracy, east_accuracy]
+    )
+
+    plt.ylabel("Test accuracy (%)")
+    plt.ylim(0, 100)
+    plt.title("One Combined CNN: Test Accuracy")
+    plt.grid(axis="y")
+    plt.tight_layout()
+    plt.show()
+
+
+# ============================================================
+# 7. EXPERIMENT 6:
+#    CROSS-DATASET RECOGNITION
+# ============================================================
+
+def experiment_6(mnist_train, mnist_test, mad_train, mad_test):
+    print("\n" + "=" * 65)
+    print("EXPERIMENT 6: CROSS-DATASET RECOGNITION")
+    print("=" * 65)
+
+    print("\nTraining Western model on MNIST...")
+    model_west = create_model()
+
+    west_train_loader = make_loader(
+        mnist_train,
+        shuffle=True
+    )
+
+    train_model(
+        model_west,
+        west_train_loader,
+        "Western model"
+    )
+
+    print("\nTraining Eastern model on MADBase...")
+    model_east = create_model()
+
+    east_train_loader = make_loader(
+        mad_train,
+        shuffle=True
+    )
+
+    train_model(
+        model_east,
+        east_train_loader,
+        "Eastern model"
+    )
+
+    # Test datasets.
+    west_test_loader = make_loader(mnist_test)
+    east_test_loader = make_loader(mad_test)
+
+    # Normal evaluation: each model on its own dataset.
+    print("\n" + "-" * 55)
+    print("NORMAL EVALUATION")
+    print("-" * 55)
+
+    west_on_west = evaluate_accuracy(
+        model_west,
+        west_test_loader,
+        "Western model on MNIST"
+    )
+
+    east_on_east = evaluate_accuracy(
+        model_east,
+        east_test_loader,
+        "Eastern model on MADBase"
+    )
+
+    # Cross evaluation: each model on the other dataset.
+    print("\n" + "-" * 55)
+    print("CROSS-DATASET EVALUATION")
+    print("-" * 55)
+
+    west_on_east = evaluate_accuracy(
+        model_west,
+        east_test_loader,
+        "Western model on MADBase"
+    )
+
+    east_on_west = evaluate_accuracy(
+        model_east,
+        west_test_loader,
+        "Eastern model on MNIST"
+    )
+
+    print("\n" + "=" * 65)
+    print("EXPERIMENT 6 RESULTS")
+    print("=" * 65)
+
+    print("\nWestern model (trained on MNIST):")
+    print(f"  Tested on MNIST:  {west_on_west:.2f}%")
+    print(f"  Tested on MADBase: {west_on_east:.2f}%")
+
+    print("\nEastern model (trained on MADBase):")
+    print(f"  Tested on MADBase: {east_on_east:.2f}%")
+    print(f"  Tested on MNIST:   {east_on_west:.2f}%")
+
+    # Plot the four results.
+    labels = [
+        "West model\n→ MNIST",
+        "West model\n→ MADBase",
+        "East model\n→ MADBase",
+        "East model\n→ MNIST"
+    ]
+
+    accuracies = [
+        west_on_west,
+        west_on_east,
+        east_on_east,
+        east_on_west
+    ]
+
+    plt.figure(figsize=(9, 5))
+
+    plt.bar(labels, accuracies)
+
+    plt.ylabel("Test accuracy (%)")
+    plt.ylim(0, 100)
+    plt.title("Cross-Dataset Recognition")
+    plt.grid(axis="y")
+    plt.tight_layout()
+    plt.show()
+
+
+# ============================================================
+# 8. CONSOLE MENU
+# ============================================================
+
+def main():
+    print("\n" + "=" * 65)
+    print("WESTERN VS EASTERN ARABIC DIGIT CNN EXPERIMENTS")
+    print("=" * 65)
+
+    print("\nChoose an experiment:")
+    print("1 - Experiment 3: Training data quantity")
+    print("2 - Experiment 5: One combined CNN")
+    print("3 - Experiment 6: Cross-dataset recognition")
+    print("0 - Exit")
+
+    choice = input("\nEnter your choice (0, 1, 2, or 3): ").strip()
+
+    if choice == "0":
+        print("Exiting program.")
+        return
+
+    if choice not in ["1", "2", "3"]:
+        print("Invalid choice. Please run the program again.")
+        return
+
+    # Load datasets only after a valid experiment is selected.
+    mnist_train, mnist_test, mad_train, mad_test = load_all_data()
+
+    if choice == "1":
+        experiment_3(
+            mnist_train,
+            mnist_test,
+            mad_train,
+            mad_test
+        )
+
+    elif choice == "2":
+        experiment_5(
+            mnist_train,
+            mnist_test,
+            mad_train,
+            mad_test
+        )
+
+    elif choice == "3":
+        experiment_6(
+            mnist_train,
+            mnist_test,
+            mad_train,
+            mad_test
+        )
+
+    print("\nExperiment finished.")
+
+
+if __name__ == "__main__":
+    main()
