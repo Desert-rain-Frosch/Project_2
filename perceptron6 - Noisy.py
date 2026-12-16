@@ -77,7 +77,35 @@ class AddGaussianNoise:
         noisy_image = image + noise
 
         return torch.clamp(noisy_image, 0.0, 1.0)
-#------
+#------ Scotoma-like circle overlay
+class AddBlackCircle:
+    def __init__(self, radius=5):
+        self.radius = radius
+
+    def __call__(self, image):
+        image = image.clone()
+
+        height, width = image.shape[-2:]
+
+        center_x = (width - 1) / 2
+        center_y = (height - 1) / 2
+
+        y, x = torch.meshgrid(
+            torch.arange(height, device=image.device),
+            torch.arange(width, device=image.device),
+            indexing="ij"
+        )
+
+        mask = (
+            (x - center_x)**2 +
+            (y - center_y)**2
+            <= self.radius**2
+        )
+
+        image[:, mask] = 0.0 # Every pixel that sfalls inside the occlusion circle is set to black
+
+        return image
+
 #----- Separating 'trasnforms' into _train and _test to test on noisy data without training on it
 noise_level = 0.2
 
@@ -93,6 +121,16 @@ transform_test = transforms.Compose([
     transforms.Resize((28, 28)),
     transforms.ToTensor(),
     AddGaussianNoise(mean=0.0, std=noise_level),
+    transforms.Normalize((0.1307,), (0.3081,))
+])
+
+circle_radius = 5
+
+transform_circle = transforms.Compose([
+    transforms.Grayscale(num_output_channels=1),
+    transforms.Resize((28, 28)),
+    transforms.ToTensor(),
+    AddBlackCircle(radius=circle_radius),
     transforms.Normalize((0.1307,), (0.3081,))
 ])
 
@@ -183,6 +221,19 @@ train_loader = torch.utils.data.DataLoader(
 
 test_loader = torch.utils.data.DataLoader(
     test_dataset,
+    batch_size=batch_size,
+    shuffle=False
+)
+
+#--------------- For comparing effects of distortion the two systems
+test_loader_west = torch.utils.data.DataLoader(
+    west_arabic_test,
+    batch_size=batch_size,
+    shuffle=False
+)
+
+test_loader_east = torch.utils.data.DataLoader(
+    east_arabic_test,
     batch_size=batch_size,
     shuffle=False
 )
@@ -437,7 +488,8 @@ draw_digits(model, device)
 
 #---------------------- Noise level confidence plot
 noise_levels = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
-accuracies = []
+accuracies_west = []
+accuracies_east = []
 
 for level in noise_levels:
 
@@ -454,22 +506,151 @@ for level in noise_levels:
     west_arabic_test.transform = noisy_transform
     east_arabic_test.transform = noisy_transform
 
-    # Evaluate the already trained model
-    acc, _ = evaluate(
-        model, test_loader, device,
+    # Evaluate Western Arabic
+    torch.manual_seed(42)
+
+    acc_west, _ = evaluate(
+        model, test_loader_west, device,
         max_mistakes_to_store=0
     )
 
-    accuracies.append(acc)
+    # Evaluate Eastern Arabic
+    torch.manual_seed(42)
 
-    print(f"Noise: {level:.2f} | Accuracy: {acc:.2f}%")
+    acc_east, _ = evaluate(
+        model, test_loader_east, device,
+        max_mistakes_to_store=0
+    )
+
+    # Store results separately
+    accuracies_west.append(acc_west)
+    accuracies_east.append(acc_east)
+
+    print(
+        f"Noise: {level:.2f} | "
+        f"Western accuracy: {acc_west:.2f}% | "
+        f"Eastern accuracy: {acc_east:.2f}%"
+    )
+
+#---------- Scotoma
+circle_radii = [0, 2, 4, 6, 8, 10, 12, 14]
+
+circle_accuracies_west = []
+circle_accuracies_east = []
+
+for radius in circle_radii:
+
+    # Create transformation with current circle radius
+    circle_transform = transforms.Compose([
+        transforms.Grayscale(num_output_channels=1),
+        transforms.Resize((28, 28)),
+        transforms.ToTensor(),
+        AddBlackCircle(radius=radius),
+        transforms.Normalize((0.1307,), (0.3081,))
+    ])
+
+    # Apply circle to both test datasets
+    west_arabic_test.transform = circle_transform
+    east_arabic_test.transform = circle_transform
+
+    # Evaluate Western Arabic
+    acc_west, _ = evaluate(
+        model, test_loader_west, device,
+        max_mistakes_to_store=0
+    )
+
+    # Evaluate Eastern Arabic
+    acc_east, _ = evaluate(
+        model, test_loader_east, device,
+        max_mistakes_to_store=0
+    )
+
+    # Store results
+    circle_accuracies_west.append(acc_west)
+    circle_accuracies_east.append(acc_east)
+
+    print(
+        f"Radius: {radius} px | "
+        f"Western accuracy: {acc_west:.2f}% | "
+        f"Eastern accuracy: {acc_east:.2f}%"
+    )
+
+#    # Evaluate the already trained model
+#    acc, _ = evaluate(
+#        model, test_loader, device,
+#        max_mistakes_to_store=0
+#    )
+
+#    accuracies.append(acc)
+
+#    print(f"Noise: {level:.2f} | Accuracy: {acc:.2f}%")
 
 # Plot the results
-plt.plot(noise_levels, accuracies, marker='o')
-plt.xlabel("Noise level (standard deviation)")
-plt.ylabel("Test accuracy (%)")
-plt.title("Effect of Gaussian noise on CNN accuracy")
-plt.ylim(0, 100)
+#plt.plot(noise_levels, accuracies, marker='o')
+#plt.xlabel("Noise level (standard deviation)")
+#plt.ylabel("Test accuracy (%)")
+#plt.title("Effect of Gaussian noise on CNN accuracy")
+#plt.ylim(0, 100)
+#plt.grid(True)
+#plt.show()
+#---------------------- Loss calculations
+loss_west = [
+    accuracies_west[0] - acc
+    for acc in accuracies_west
+]
+
+loss_east = [
+    accuracies_east[0] - acc
+    for acc in accuracies_east
+]
+#----------------------
+plt.figure(figsize=(10, 6))
+
+plt.plot(
+    noise_levels, loss_west,
+    marker='o', color='#ff5858', #'blue'
+    label='Western Arabic'
+)
+
+plt.plot(
+    noise_levels, loss_east,
+    marker='s', color='#a5cf27',
+    label='Eastern Arabic'
+)
+
+plt.xlabel("Noise level")
+plt.ylabel("Accuracy loss (percentage points)")
+plt.title("Noise-induced accuracy loss")
+plt.legend()
 plt.grid(True)
 plt.show()
-#----------------------
+
+#-----------------------------
+plt.figure(figsize=(10, 6))
+
+plt.plot(
+    circle_radii,
+    circle_accuracies_west,
+    marker='o',
+    color='blue',
+    label='Western Arabic (MNIST)'
+)
+
+plt.plot(
+    circle_radii,
+    circle_accuracies_east,
+    marker='s',
+    color='orange',
+    label='Eastern Arabic (MADBase)'
+)
+
+plt.xlabel("Circle radius (pixels)")
+plt.ylabel("Test accuracy (%)")
+plt.title("Effect of central occlusion on digit recognition")
+
+plt.ylim(0, 100)
+plt.xticks(circle_radii)
+plt.legend()
+plt.grid(True)
+plt.tight_layout()
+plt.show()
