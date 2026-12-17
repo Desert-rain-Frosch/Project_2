@@ -372,7 +372,9 @@ else:
     print("No mistakes stored. Try fewer epochs or store more mistakes.")
 
 #------------- Examples
-def visualize_impairments(n_examples=5):
+def visualize_impairments(n_examples=3):
+
+    print("Starting visualisation...")
 
     # Convert original images into tensors
     base_transform = transforms.Compose([
@@ -392,9 +394,10 @@ def visualize_impairments(n_examples=5):
 
     # Create figure
     fig, axes = plt.subplots(
-        n_examples * 2,
         len(impairments),
-        figsize=(12, n_examples * 3)
+        n_examples * 2,
+        figsize=(n_examples * 4, len(impairments) * 2),
+        squeeze=False
     )
 
     for i in range(n_examples):
@@ -406,7 +409,7 @@ def visualize_impairments(n_examples=5):
         west_image = west_image.unsqueeze(0).float() / 255.0
 
         # Get original Eastern Arabic image
-        east_sample = east_arabic_test["test"][i]
+        east_sample = east_arabic_test.dataset[i]
         east_image = base_transform(east_sample["image"])
         east_label = int(east_sample["label"])
 
@@ -417,7 +420,7 @@ def visualize_impairments(n_examples=5):
             east_impaired = impairment(east_image.clone())
 
             # Display Western Arabic
-            axes[i, j].imshow(
+            axes[j, i].imshow(
                 west_impaired.squeeze().cpu().numpy(),
                 cmap="gray",
                 vmin=0,
@@ -425,32 +428,33 @@ def visualize_impairments(n_examples=5):
             )
 
             # Display Eastern Arabic
-            axes[i + n_examples, j].imshow(
+            axes[j, i + n_examples].imshow(
                 east_impaired.squeeze().cpu().numpy(),
                 cmap="gray",
                 vmin=0,
                 vmax=1
             )
 
-            axes[i, j].set_xticks([])
-            axes[i, j].set_yticks([])
+            # Remove axis ticks
+            axes[j, i].set_xticks([])
+            axes[j, i].set_yticks([])
 
-            axes[i + n_examples, j].set_xticks([])
-            axes[i + n_examples, j].set_yticks([])
+            axes[j, i + n_examples].set_xticks([])
+            axes[j, i + n_examples].set_yticks([])
 
             # Column titles
-            if i == 0:
-                axes[i, j].set_title(name)
-
-            # Row labels
             if j == 0:
-                axes[i, j].set_ylabel(
+                axes[j, i].set_title(
                     f"Western: {west_label}"
                 )
 
-                axes[i + n_examples, j].set_ylabel(
+                axes[j, i + n_examples].set_title(
                     f"Eastern: {east_label}"
                 )
+
+            # Row labels
+            if i == 0:
+                axes[j, i].set_ylabel(name)
 
     fig.suptitle(
         "Comparison of visual impairments",
@@ -458,16 +462,27 @@ def visualize_impairments(n_examples=5):
     )
 
     plt.tight_layout()
+
     plt.savefig(
         "visual_impairment_examples.png",
         dpi=300,
         bbox_inches="tight"
     )
-    plt.show()
 
-    visualize_impairments(n_examples=5)
+    print("Figure created and saved.")
+
+    plt.show(block=True)
+
+    print("Visualization finished.")
 
 # ---------------------------
+
+print("Calling visualization function...")
+
+visualize_impairments(n_examples=3)
+
+print("Starting interactive drawing window...")
+
 # 7) Interactive digit recognition (optional demo)
 # ---------------------------
 # Draw a digit with the mouse and watch the trained CNN classify it.
@@ -780,6 +795,117 @@ for coverage in coverage_levels:
 #plt.ylim(0, 100)
 #plt.grid(True)
 #plt.show()
+#------------- Examples
+def visualize_impairments(n_examples=5):
+
+    print("Starting visualisation...")
+
+    # Convert original images into tensors
+    base_transform = transforms.Compose([
+        transforms.Grayscale(num_output_channels=1),
+        transforms.Resize((28, 28)),
+        transforms.ToTensor()
+    ])
+
+    # Define the different impairment conditions
+    impairments = [
+        ("Original", lambda x: x),
+        ("Gaussian noise", AddGaussianNoise(mean=0.0, std=0.3)),
+        ("Central occlusion", AddBlackCircle(radius=6)),
+        ("Left obscured", AddHemianopsia(coverage=0.5, side="left")),
+        ("Right obscured", AddHemianopsia(coverage=0.5, side="right"))
+    ]
+
+    # Create figure
+    fig, axes = plt.subplots(
+        n_examples * 2,
+        len(impairments),
+        figsize=(12, n_examples * 3)
+    )
+
+    for i in range(n_examples):
+
+        # Get original Western Arabic image
+        west_image = west_arabic_test.data[i]
+        west_label = int(west_arabic_test.targets[i])
+
+        west_image = west_image.unsqueeze(0).float() / 255.0
+
+        # Get original Eastern Arabic image
+        east_sample = east_arabic_test.dataset[i]
+        east_image = base_transform(east_sample["image"])
+        east_label = int(east_sample["label"])
+
+        # Apply every impairment
+        for j, (name, impairment) in enumerate(impairments):
+
+            west_impaired = impairment(west_image.clone())
+            east_impaired = impairment(east_image.clone())
+
+            # Display Western Arabic
+            axes[i, j].imshow(
+                west_impaired.squeeze().cpu().numpy(),
+                cmap="gray",
+                vmin=0,
+                vmax=1
+            )
+
+            # Display Eastern Arabic
+            axes[i + n_examples, j].imshow(
+                east_impaired.squeeze().cpu().numpy(),
+                cmap="gray",
+                vmin=0,
+                vmax=1
+            )
+
+            axes[i, j].set_xticks([])
+            axes[i, j].set_yticks([])
+
+            axes[i + n_examples, j].set_xticks([])
+            axes[i + n_examples, j].set_yticks([])
+
+            # Column titles
+            if i == 0:
+                axes[i, j].set_title(name)
+
+            # Row labels
+            if j == 0:
+                axes[i, j].set_ylabel(
+                    f"Western: {west_label}"
+                )
+
+                axes[i + n_examples, j].set_ylabel(
+                    f"Eastern: {east_label}"
+                )
+
+    fig.suptitle(
+        "Comparison of visual impairments",
+        fontsize=16
+    )
+
+    plt.tight_layout()
+
+    plt.savefig(
+        "visual_impairment_examples.png",
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+    print("Figure created and saved.")
+
+    plt.show(block=True)
+
+    print("Visualization finished.")
+
+# ---------------------------
+
+print("Calling visualization function...")
+
+visualize_impairments(n_examples=3)
+
+print("Starting interactive drawing window...")
+
+
 #---------------------- Loss calculations
 loss_west = [
     accuracies_west[0] - acc
