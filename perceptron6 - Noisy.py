@@ -105,7 +105,33 @@ class AddBlackCircle:
         image[:, mask] = 0.0 # Every pixel that sfalls inside the occlusion circle is set to black
 
         return image
+#------------------ Hemianopsia
+class AddHemianopsia:
+    def __init__(self, coverage=0.5, side="left"):
+        self.coverage = coverage
+        self.side = side
 
+        if not 0 <= coverage <= 1:
+            raise ValueError("Coverage must be between 0 and 1")
+
+        if side not in ("left", "right"):
+            raise ValueError("Side must be left or right")
+
+    def __call__(self, image):
+        image = image.clone()
+
+        height, width = image.shape[-2:]
+
+        covered_pixels = round(width * self.coverage)
+
+        if self.side == "left":
+            image[:, :, :covered_pixels] = 0.0
+
+        elif self.side == "right":
+            image[:, :, width-covered_pixels:] = 0.0
+
+        return image
+#----------------
 #----- Separating 'trasnforms' into _train and _test to test on noisy data without training on it
 noise_level = 0.2
 
@@ -123,7 +149,7 @@ transform_test = transforms.Compose([
     AddGaussianNoise(mean=0.0, std=noise_level),
     transforms.Normalize((0.1307,), (0.3081,))
 ])
-
+#----------------
 circle_radius = 5
 
 transform_circle = transforms.Compose([
@@ -131,6 +157,14 @@ transform_circle = transforms.Compose([
     transforms.Resize((28, 28)),
     transforms.ToTensor(),
     AddBlackCircle(radius=circle_radius),
+    transforms.Normalize((0.1307,), (0.3081,))
+])
+#----------------
+transform_hemianopsia = transforms.Compose([
+    transforms.Grayscale(num_output_channels=1),
+    transforms.Resize((28, 28)),
+    transforms.ToTensor(),
+    AddHemianopsia(coverage=0.5, side="left"),
     transforms.Normalize((0.1307,), (0.3081,))
 ])
 
@@ -337,6 +371,102 @@ if len(mistakes) > 0:
 else:
     print("No mistakes stored. Try fewer epochs or store more mistakes.")
 
+#------------- Examples
+def visualize_impairments(n_examples=5):
+
+    # Convert original images into tensors
+    base_transform = transforms.Compose([
+        transforms.Grayscale(num_output_channels=1),
+        transforms.Resize((28, 28)),
+        transforms.ToTensor()
+    ])
+
+    # Define the different impairment conditions
+    impairments = [
+        ("Original", lambda x: x),
+        ("Gaussian noise", AddGaussianNoise(mean=0.0, std=0.3)),
+        ("Central occlusion", AddBlackCircle(radius=6)),
+        ("Left obscured", AddHemianopsia(coverage=0.5, side="left")),
+        ("Right obscured", AddHemianopsia(coverage=0.5, side="right"))
+    ]
+
+    # Create figure
+    fig, axes = plt.subplots(
+        n_examples * 2,
+        len(impairments),
+        figsize=(12, n_examples * 3)
+    )
+
+    for i in range(n_examples):
+
+        # Get original Western Arabic image
+        west_image = west_arabic_test.data[i]
+        west_label = int(west_arabic_test.targets[i])
+
+        west_image = west_image.unsqueeze(0).float() / 255.0
+
+        # Get original Eastern Arabic image
+        east_sample = east_arabic_test["test"][i]
+        east_image = base_transform(east_sample["image"])
+        east_label = int(east_sample["label"])
+
+        # Apply every impairment
+        for j, (name, impairment) in enumerate(impairments):
+
+            west_impaired = impairment(west_image.clone())
+            east_impaired = impairment(east_image.clone())
+
+            # Display Western Arabic
+            axes[i, j].imshow(
+                west_impaired.squeeze().cpu().numpy(),
+                cmap="gray",
+                vmin=0,
+                vmax=1
+            )
+
+            # Display Eastern Arabic
+            axes[i + n_examples, j].imshow(
+                east_impaired.squeeze().cpu().numpy(),
+                cmap="gray",
+                vmin=0,
+                vmax=1
+            )
+
+            axes[i, j].set_xticks([])
+            axes[i, j].set_yticks([])
+
+            axes[i + n_examples, j].set_xticks([])
+            axes[i + n_examples, j].set_yticks([])
+
+            # Column titles
+            if i == 0:
+                axes[i, j].set_title(name)
+
+            # Row labels
+            if j == 0:
+                axes[i, j].set_ylabel(
+                    f"Western: {west_label}"
+                )
+
+                axes[i + n_examples, j].set_ylabel(
+                    f"Eastern: {east_label}"
+                )
+
+    fig.suptitle(
+        "Comparison of visual impairments",
+        fontsize=16
+    )
+
+    plt.tight_layout()
+    plt.savefig(
+        "visual_impairment_examples.png",
+        dpi=300,
+        bbox_inches="tight"
+    )
+    plt.show()
+
+    visualize_impairments(n_examples=5)
+
 # ---------------------------
 # 7) Interactive digit recognition (optional demo)
 # ---------------------------
@@ -359,7 +489,7 @@ def draw_digits(model, device):
     # Left panel: the same 28 x 28 pixels that the CNN receives.
     canvas = ax_draw.imshow(image, cmap='gray', vmin=0, vmax=1,
                             interpolation='nearest')
-    ax_draw.set_title('Draw an Eastern Arabic digit')
+    ax_draw.set_title('Draw a digit')
     ax_draw.set_xticks([])
     ax_draw.set_yticks([])
     ax_draw.set_xlabel('Draw large and near the centre')
@@ -486,7 +616,7 @@ def draw_digits(model, device):
 
 draw_digits(model, device)
 
-#---------------------- Noise level confidence plot
+#---------------------- Noise level testing
 noise_levels = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
 accuracies_west = []
 accuracies_east = []
@@ -532,7 +662,7 @@ for level in noise_levels:
         f"Eastern accuracy: {acc_east:.2f}%"
     )
 
-#---------- Scotoma
+#---------- Scotoma accuracy testing
 circle_radii = [0, 2, 4, 6, 8, 10, 12, 14]
 
 circle_accuracies_west = []
@@ -575,6 +705,63 @@ for radius in circle_radii:
         f"Eastern accuracy: {acc_east:.2f}%"
     )
 
+#---------- Hemianopsia accuracy testing
+coverage_levels = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+
+hemianopsia_west_left = []
+hemianopsia_west_right = []
+
+hemianopsia_east_left = []
+hemianopsia_east_right = []
+
+for coverage in coverage_levels:
+
+    for side in ["left", "right"]:
+
+        # Create transformation
+        hemianopsia_transform = transforms.Compose([
+            transforms.Grayscale(num_output_channels=1),
+            transforms.Resize((28, 28)),
+            transforms.ToTensor(),
+            AddHemianopsia(
+                coverage=coverage,
+                side=side
+            ),
+            transforms.Normalize((0.1307,), (0.3081,))
+        ])
+
+        # Apply transformation to both test datasets
+        west_arabic_test.transform = hemianopsia_transform
+        east_arabic_test.transform = hemianopsia_transform
+
+        # Evaluate Western Arabic
+        acc_west, _ = evaluate(
+            model, test_loader_west, device,
+            max_mistakes_to_store=0
+        )
+
+        # Evaluate Eastern Arabic
+        acc_east, _ = evaluate(
+            model, test_loader_east, device,
+            max_mistakes_to_store=0
+        )
+
+        # Store results depending on obscured side
+        if side == "left":
+            hemianopsia_west_left.append(acc_west)
+            hemianopsia_east_left.append(acc_east)
+
+        else:
+            hemianopsia_west_right.append(acc_west)
+            hemianopsia_east_right.append(acc_east)
+
+        print(
+            f"Coverage: {coverage * 100:.0f}% | "
+            f"Side: {side} | "
+            f"Western accuracy: {acc_west:.2f}% | "
+            f"Eastern accuracy: {acc_east:.2f}%"
+        )
+
 #    # Evaluate the already trained model
 #    acc, _ = evaluate(
 #        model, test_loader, device,
@@ -603,49 +790,51 @@ loss_east = [
     accuracies_east[0] - acc
     for acc in accuracies_east
 ]
-#----------------------
+#---------------------- Noise plot
 plt.figure(figsize=(10, 6))
 
 plt.plot(
-    noise_levels, loss_west,
-    marker='o', color='#ff5858', #'blue'
+    noise_levels, accuracies_west,
+    marker='o',
+    color='#ff5858', #'blue'
     label='Western Arabic'
 )
 
 plt.plot(
-    noise_levels, loss_east,
-    marker='s', color='#a5cf27',
+    noise_levels, accuracies_east,
+    marker='s',
+    color='#a5cf27',
     label='Eastern Arabic'
 )
 
 plt.xlabel("Noise level")
-plt.ylabel("Accuracy loss (percentage points)")
-plt.title("Noise-induced accuracy loss")
+plt.ylabel("Accuracy rate (percentage points)")
+plt.title("Effect of noise on digit recognition")
 plt.legend()
 plt.grid(True)
 plt.show()
 
-#-----------------------------
+#----------------------------- Scotoma plot
 plt.figure(figsize=(10, 6))
 
 plt.plot(
     circle_radii,
     circle_accuracies_west,
     marker='o',
-    color='blue',
-    label='Western Arabic (MNIST)'
+    color='#ff5858',
+    label='Western Arabic'
 )
 
 plt.plot(
     circle_radii,
     circle_accuracies_east,
     marker='s',
-    color='orange',
-    label='Eastern Arabic (MADBase)'
+    color='#a5cf27',
+    label='Eastern Arabic'
 )
 
-plt.xlabel("Circle radius (pixels)")
-plt.ylabel("Test accuracy (%)")
+plt.xlabel("Occlusion radius (pixels)")
+plt.ylabel("Accuracy rate (percentage points)")
 plt.title("Effect of central occlusion on digit recognition")
 
 plt.ylim(0, 100)
@@ -654,3 +843,62 @@ plt.legend()
 plt.grid(True)
 plt.tight_layout()
 plt.show()
+
+#----------------------------- Hemianopsia plot
+plt.figure(figsize=(10, 6))
+
+coverage_percent = [
+    round(c * 28) / 28 * 100
+    for c in coverage_levels
+]
+
+plt.plot(
+    coverage_percent,
+    hemianopsia_west_left,
+    marker='o',
+    color='#ff5858',
+    linestyle='-',
+    label='Western Arabic - Left obscured'
+)
+
+plt.plot(
+    coverage_percent,
+    hemianopsia_west_right,
+    marker='o',
+    color='#ff5858',
+    linestyle='--',
+    label='Western Arabic - Right obscured'
+)
+
+plt.plot(
+    coverage_percent,
+    hemianopsia_east_left,
+    marker='s',
+    color='#a5cf27',
+    linestyle='-',
+    label='Eastern Arabic - Left obscured'
+)
+
+plt.plot(
+    coverage_percent,
+    hemianopsia_east_right,
+    marker='s',
+    color='#a5cf27',
+    linestyle='--',
+    label='Eastern Arabic - Right obscured'
+)
+
+plt.xlabel("Share of image obscured (%)")
+plt.ylabel("Accuracy rate (percentage points)")
+plt.title("Effect of visual field loss on digit recognition")
+
+plt.ylim(0, 100)
+plt.xticks(coverage_percent, [
+    f"{c:.1f}" for c in coverage_percent
+])
+plt.axvline(50, color='gray', linestyle=':')
+plt.legend()
+plt.grid(True)
+plt.tight_layout()
+plt.show()
+
