@@ -10,7 +10,7 @@ The drawing board sends the same image to both models independently.
 
 import numpy as np
 import matplotlib
-matplotlib.use("MacOSX")  # interactive backend on macOS; must be before pyplot
+matplotlib.use("TkAgg")  # interactive backend on macOS; must be before pyplot
 import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
@@ -292,8 +292,7 @@ def draw_digits(model_west, model_east, device):
     info_text = ax_info.text(
         0.05, 0.5,
         "Draw a digit to see both predictions.\n\n"
-        "The two models are independent:\n"
-        "the same drawing can be read differently.",
+        "Green bar = winning class.",
         ha="left",
         va="center",
         fontsize=12,
@@ -343,7 +342,8 @@ def draw_digits(model_west, model_east, device):
             info_text.set_text(
                 "Draw a digit to see both predictions.\n\n"
                 "The two models are independent:\n"
-                "the same drawing can be read differently."
+                "the same drawing can be read differently.\n\n"
+                "Green bar = winning class."
             )
         else:
             west_conf = west_probs[west_winner]
@@ -363,14 +363,41 @@ def draw_digits(model_west, model_east, device):
                 fontsize=13
             )
 
+            west_runner = int(np.argsort(west_probs)[-2])
+            east_runner = int(np.argsort(east_probs)[-2])
+
+            west_gap = west_conf - west_probs[west_runner]
+            east_gap = east_conf - east_probs[east_runner]
+
+            if west_winner == east_winner:
+                agreement = f"Both models read this as {west_winner}."
+            else:
+                agreement = (
+                    f"Western {west_winner} "
+                    f"vs Eastern {EASTERN_DIGITS[east_winner]}."
+                )
+
+            if west_conf >= east_conf:
+                confidence_line = (
+                    f"Western model is more confident "
+                    f"by {west_conf - east_conf:.1f} points."
+                )
+            else:
+                confidence_line = (
+                    f"Eastern model is more confident "
+                    f"by {east_conf - west_conf:.1f} points."
+                )
+
             info_text.set_text(
-                f"Same drawing, two independent models:\n\n"
-                f"Western model: {west_winner} "
-                f"({west_conf:.1f}%)\n"
-                f"Eastern model: {EASTERN_DIGITS[east_winner]} "
-                f"({east_conf:.1f}%)\n\n"
-                "A circle can look like Western 0\n"
-                "and Eastern Arabic 5 at the same time."
+                f"{agreement}\n\n"
+                f"{confidence_line}\n\n"
+                f"Western runner-up: {west_runner} "
+                f"({west_probs[west_runner]:.1f}%, "
+                f"{west_gap:.1f} pts behind)\n"
+                f"Eastern runner-up: {EASTERN_DIGITS[east_runner]} "
+                f"({east_probs[east_runner]:.1f}%, "
+                f"{east_gap:.1f} pts behind)\n\n"
+                "Green bar = winning class."
             )
 
         fig.canvas.draw_idle()
